@@ -30,11 +30,12 @@ export function AppProvider({ children }) {
   identityRef.current = identity;
 
   // ---------- Identity ----------
+  // Generate + register, persist to local storage, but DO NOT activate the
+  // session yet: the user must first see and save their recovery phrase.
   const createIdentity = useCallback(async (handle) => {
     const id = generateIdentity(handle);
     await api.register(id);
     store.setIdentity(id);
-    setIdentity(id);
     return id;
   }, []);
 
