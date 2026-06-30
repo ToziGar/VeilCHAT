@@ -1,0 +1,66 @@
+{
+  "summary": "Frontend E2E testing of VeilChat. Two critical bugs found: (1) the recovery phrase is NEVER shown to the user during identity creation - the Onboarding component unmounts as soon as setIdentity is called in createIdentity, so users cannot save their recovery phrase and therefore cannot restore. (2) The GhostLock screen only triggers an unlock attempt when the PIN reaches EXACTLY 6 digits, but PIN setup allows 4-6 digits - a 4 or 5 digit PIN can never be entered, permanently locking the user out. All other E2EE flows (two-user encrypted messaging, decryption on recipient, ephemeral self-destruct on both sides, safety number symmetry, add-contact error handling, ghost lock-after-reload, wrong-PIN keeps locked) WORK correctly.",
+  "backend_issues": { "critical": [], "minor": [] },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "Onboarding (src/screens/Onboarding.jsx + context/AppContext.js)",
+        "issue": "After clicking confirm-identity-button, the user is taken DIRECTLY to the Chat List and the recovery-phrase step is skipped entirely. Root cause: createIdentity() calls setIdentity(id) before setStep('recovery'); the moment identity is truthy, Shell renders ChatList instead of Onboarding, so the recovery-phrase screen never mounts. This breaks the entire restore-with-recovery-phrase flow because the user never sees the phrase to save.",
+        "selector": "[data-testid=\"recovery-phrase\"]",
+        "priority": "CRITICAL"
+      },
+      {
+        "component": "GhostLock (src/components/GhostLock.jsx)",
+        "issue": "Unlock is only attempted when entered PIN length === 6 (line: `if (next.length === 6) { ... unlock(next) ... }`). However Settings allows users to set a PIN of 4-6 digits (`disabled={pin.length < 4}`). If a user saves a 4 or 5 digit PIN, they can NEVER unlock the app because the keypad never auto-submits and there is no explicit submit button. Test: set PIN '1234', reload, all 4 dots fill but unlock(...) is never called.",
+        "selector": "[data-testid=\"ghost-lock-screen\"]",
+        "priority": "CRITICAL"
+      }
+    ],
+    "integration_issues": [
+      {
+        "flow": "Identity restore",
+        "issue": "Cannot be exercised by a real end user because the recovery phrase is never displayed during creation (see Onboarding bug). The restore code path itself is implemented (importRecovery + api.register) and the recovery-input/confirm-identity-button selectors exist, but practically untestable end-to-end without copying the secret out of localStorage.",
+        "affected_selectors": ["[data-testid=\"recovery-phrase\"]", "[data-testid=\"recovery-input\"]"]
+      }
+    ],
+    "design_issues": []
+  },
+  "test_results_passed": [
+    "Welcome screen loads with start-create-button and start-restore-button",
+    "Identity creation (handle 3+ chars) succeeds and registers with backend",
+    "Chat list shows VeilChat header, E2EE green banner, and 'Sin conversaciones' empty state",
+    "Settings -> Mi identidad shows my-handle, my-veil-id (base58, ~44 chars) and QR; copy-veil-id-button works",
+    "Two-user E2EE messaging: Bob adds Alice by VeilID, sends message, Alice receives within ~3-6s via poll and decrypts to exact plaintext",
+    "Reply path: Alice -> Bob also decrypts correctly",
+    "Self-destruct ttl-10: countdown timer visible on sender bubble; message disappears from BOTH sender and receiver after ~10-13s",
+    "Safety number is identical (symmetric) when computed from Alice's side and Bob's side",
+    "Add contact with non-existent handle/VeilID shows add-contact-error in red",
+    "Ghost PIN setup persists; after reload ghost-lock-screen is shown",
+    "Wrong PIN keeps the lock screen visible"
+  ],
+  "test_results_failed": [
+    "Recovery phrase never rendered after confirm-identity-button (recovery_phrase_shown_on_create=False)",
+    "Correct 4-digit PIN does NOT unlock the GhostLock screen (correct_pin_unlocks=False) - never reaches unlock() because length<6"
+  ],
+  "test_report_links": [],
+  "action_items": [
+    "Fix Onboarding/AppContext: do NOT call setIdentity inside createIdentity until the user has acknowledged the recovery phrase. Suggested fix: split createIdentity into (a) generateAndRegister(handle) which generates+registers and returns the id WITHOUT calling setIdentity, and (b) finalizeIdentity(id) called by finish-onboarding-button to setIdentity + persist. Onboarding can hold the pending id in local state and reveal the recovery phrase before commit.",
+    "Fix GhostLock.jsx press() logic: change the auto-submit condition from `if (next.length === 6)` to `if (next.length >= 4)` AND/OR add an explicit submit button. Alternatively store the saved PIN length and trigger unlock once `next.length === storedPinLength`. Safer fix is to require the user to press an explicit unlock button so users can choose 4, 5, or 6 digit PINs as the setup screen advertises.",
+    "Consider showing recovery-phrase on the Restore flow too if the user wants to confirm what they just typed (cosmetic).",
+    "After fixes, re-test the full restore flow end-to-end (it could not be verified this iteration)."
+  ],
+  "critical_code_review_comments": [
+    "AppContext.createIdentity mutates global identity state too early, causing the parent Shell to unmount Onboarding before the recovery step renders. setIdentity must be deferred until user confirms phrase saved.",
+    "GhostLock hard-codes 6-digit PIN length in press() but Settings savePin allows 4-6. The two must agree. Best practice: persist pin length alongside the pin and use it for the unlock trigger, or use an explicit Confirm button.",
+    "Onboarding 'finish-onboarding-button' currently calls window.location.reload() which works but is heavy; a soft route to / would suffice once setIdentity is deferred properly.",
+    "api.resolveByHandle / resolveById errors are surfaced generically; OK for now but consider distinguishing 404 vs network."
+  ],
+  "updated_files": [],
+  "success_rate": { "backend": "n/a (not in scope)", "frontend": "82% (11/13 critical assertions pass)" },
+  "test_credentials": "None - anonymous identities generated in-app",
+  "seed_data_creation": "Random aliases alice_<n> and bob_<n> generated per run; identities registered against backend; messages relayed; ephemeral content auto-purges",
+  "retest_needed": true,
+  "main_agent_can_self_test": false,
+  "context_for_next_testing_agent": "Use TWO browser contexts (browser.new_context) for two-user E2EE tests because messages are deleted on delivery and history is localStorage-only. Wait ~3-6s for poll delivery. After main-agent fix, verify (a) recovery-phrase appears between confirm-identity-button and finish-onboarding-button, (b) saved 4-digit PIN unlocks the GhostLock. Existing data-testids are all reliable and Spanish. App base URL: https://anonymous-cipher-app.preview.emergentagent.com",
+  "rca of the issue": "Bug 1 (recovery phrase invisible): createIdentity in AppContext.js sets identity state immediately after backend register. Shell in App.js renders <ChatList/> as soon as identity is truthy, unmounting <Onboarding/> before it can call setStep('recovery'). The setState calls execute but on an unmounted component path. Reproduction: clear localStorage, click start-create-button, enter alias, click confirm-identity-button -> you land on ChatList instead of seeing recovery-phrase. Fix: defer setIdentity until finish-onboarding-button is clicked (split createIdentity into register-only and commit). Bug 2 (4-digit PIN never unlocks): GhostLock.press() only attempts unlock when entered PIN reaches exactly 6 digits; Settings allows saving 4-6 digit PINs. A user with a 4 or 5 digit PIN is permanently locked out. Reproduction: set PIN '1234', reload page, dots fill but nothing happens; even entering '1234' again does nothing. Fix: trigger unlock when length >= 4 (after a small debounce) or store and compare to saved PIN length, or add an explicit unlock button."
+}
